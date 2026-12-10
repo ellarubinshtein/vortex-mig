@@ -122,10 +122,10 @@ struct AxiSlave {
         top->m_arready = !r_inflight;
         top->m_rvalid = r_inflight;
         top->m_rid    = r_id;
-        top->m_rlast  = 1;
+        top->m_rlast  = (r_beat == r_len);
         top->m_rresp  = 0;
         if (r_inflight) {
-            mem_read_cl(r_addr, vortex::VDataCast<uint32_t*, sizeof(top->m_rdata)>::get(top->m_rdata));
+            mem_read_cl(r_addr + 64 * r_beat, vortex::VDataCast<uint32_t*, sizeof(top->m_rdata)>::get(top->m_rdata)); // r_addr addapted
         }
 
         top->m_awready = !aw_taken;
@@ -136,22 +136,32 @@ struct AxiSlave {
     }
     template <typename T>
     void posedge_update(T* top) {
-        if (top->m_arvalid && top->m_arready) {
+        if (top->m_arvalid && top->m_arready) { // Read Address (AR)
             r_inflight = true; r_addr = top->m_araddr; r_id = top->m_arid;
-        } else if (r_inflight && top->m_rvalid && top->m_rready) {
-            r_inflight = false;
+            r_len = top->m_arlen; // beats in this burst, minus 1
+            r_beat = 0; // start with the first beat
+        } else if (r_inflight && top->m_rvalid && top->m_rready) { // Read data (R)
+            if (r_beat == r_len) r_inflight = false; // last beat sent: burst done
+            else r_beat++; //go on to the next beat
         }
-        if (top->m_awvalid && top->m_awready) {
+        if (top->m_awvalid && top->m_awready) { // Write address (AW)
             aw_taken = true; aw_addr = top->m_awaddr; aw_id = top->m_awid;
+            aw_len = top->m_awlen;
+            w_beat = 0;
         }
-        if (aw_taken && top->m_wvalid && top->m_wready) {
-            // Write low 64 b of wdata at aw_addr.
-            uint64_t v = ((uint64_t)top->m_wdata[1] << 32) | top->m_wdata[0];
-            for (int i = 0; i < 8; ++i) {
-                int64_t a = (int64_t)aw_addr - (int64_t)MEM_BASE + i;
-                if (a >= 0 && a < MEM_SIZE) mem[a] = (uint8_t)(v >> (8 * i));
+        if (aw_taken && top->m_wvalid && top->m_wready) { // Write data (W)
+            uint64_t beat_addr = aw_addr + 64 * w_beat; // where this beat goes
+            for (int i = 0; i < 64; ++i) {                   // 64 bytes per beat
+                if (!((top->m_wstrb >> i) & 1)) continue;    // byte i not enabled: skip it
+                uint8_t byte = (uint8_t)(top->m_wdata[i / 4] >> (8 * (i % 4)));
+                int64_t a = (int64_t)beat_addr - (int64_t)MEM_BASE + i;
+                if (a >= 0 && a < MEM_SIZE) mem[a] = byte;
             }
-            aw_taken = false; b_pending = true; b_id = aw_id;
+            if (w_beat == aw_len) {                          // last beat: burst done
+                aw_taken = false; b_pending = true; b_id = aw_id;
+            } else {
+                w_beat++;
+            }
         }
         if (b_pending && top->m_bvalid && top->m_bready) b_pending = false;
     }
