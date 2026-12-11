@@ -1,0 +1,137 @@
+Your waveform shows something important, and it **corrects what I told you earlier**. I parsed your `trace.vcd` to list every DMA request, grant, start and finish (times in clock cycles):
+
+```
+cyc   44  queue 0 requests → granted → DMA starts       (stage-2 copy)
+cyc  318  DMA done
+cyc  365  queue 0 requests → granted → DMA starts       (run A)
+cyc  639  DMA done
+cyc  657  queue 1 requests → granted → DMA starts       (run B: sender's 64 KB)
+cyc  661  queue 0 requests → GRANTED while DMA busy     ← !
+cyc 2835  DMA done                                       ← only one "done"
+          (no further DMA start: the trace ends at cyc 3065)
+```
+
+**What actually happens in run B:**
+1. The sender gets the DMA, which starts its 64 KB copy.
+2. Four cycles later the receiver asks, and the arbiter **grants it immediately**. The arbiter doesn't know the DMA is busy: it grants any request every cycle.
+3. The DMA ignores that grant, because it only accepts commands when idle (`S_IDLE` in `VX_cp_dma.sv`). But the receiver's engine believes it got the DMA and starts waiting for "done".
+4. When the sender's copy finishes, the DMA's `done` pulse goes to **every** engine (`VX_cp_engine.sv:125` assumes only one engine can be waiting). The receiver takes it as its own done, and retires.
+5. **The receiver's copy is never performed.** There's no second DMA start.
+
+So the 2,199 cycles is the receiver waiting for the **sender's** copy to finish, not "wait, then do my own 288". My earlier explanation was wrong.
+
+**Why the tests didn't catch it:** run B copies the same source to the same destination as run A, so the destination already held the right data.
+
+**What this means for the project:**
+- **The leak is real.** The receiver's completion time still depends entirely on the sender, and the covert channel still works.
+- **You also found a correctness bug** in the Vortex CP: with two or more queues, a DMA command can be silently dropped while the program is told it completed. It's hidden by default because Vortex is built with one queue. This is a good result in its own right.
+- **It shapes your fix.** Any correct arbiter, round-robin or TDM, must only grant the DMA when it's **idle**. So your TDM arbiter needs a "DMA busy" input. That's a natural part of the design, and worth explaining in your write-up.
+
+**Confirm it yourself** (I'd expect this to fail): in run B, give the receiver a **different destination** and check the data afterwards. In your Stage 3 block:
+1. Add `constexpr uint64_t DST_B = DevAxiSlave::MEM_BASE + 0x8000;`
+2. In run B's receiver `send_copy`, use `DST_B` instead of `DMA_DST`.
+3. After `wait_done(CMPL1_ADDR, ++q1_seq);`, add:
+```cpp
+        bool copied = true;
+        for (uint64_t i = 0; i < DMA_BYTES; ++i)
+            if (dev.mem[DST_B - DevAxiSlave::MEM_BASE + i] != slave.mem[DMA_SRC - AxiSlave::MEM_BASE + i]) { copied = false; break; }
+        std::printf("[check] receiver's run-B copy %s\n", copied ? "arrived" : "was NEVER performed");
+```
+
+If it prints "was NEVER performed", you've confirmed the bug with a test. Then we can talk about how the fixed arbiter should be designed.
+
+
+
+**Asking more about the issue**
+
+Yes, it's round-robin, but only in a narrow sense, and it ignores whether the DMA is free.
+
+**What the arbiter does** ([VX_cp_arbiter.sv](hw/rtl/cp/VX_cp_arbiter.sv)): every cycle, it looks at which queues are asking **right now**, and grants one of them. If several ask in the same cycle, it takes turns between them: that's the round-robin part. If only one asks, that one wins immediately. The round-robin logic itself is the library module [hw/rtl/libs/VX_rr_arbiter.sv](hw/rtl/libs/VX_rr_arbiter.sv), which `VX_cp_arbiter` wraps.
+
+**What it doesn't do:** check whether the DMA is busy. Its header comment says so: *"Grant lasts one cycle; no in-flight tracking."* And it ties `grant_ready` to 1, meaning "always accept". So the arbiter grants even while the DMA is busy with another queue's copy.
+
+**The DMA:** starts a command only when it's idle. A grant that arrives while it's busy is simply ignored.
+
+Together that gives the bug:
+- The arbiter tells queue 0 "you got the DMA".
+- The DMA, busy with queue 1's copy, ignores it.
+- Queue 0 waits for "done", gets queue 1's done, and thinks its own copy finished.
+
+**Did they aim for round-robin?** Yes, between requesters arriving at the same moment. But they apparently assumed the DMA would never be busy when a grant arrives: the engine's comment at [VX_cp_engine.sv:125](hw/rtl/cp/VX_cp_engine.sv#L125) says only one engine can be waiting at a time. That's true with one queue, the default build, and false with two. A complete arbiter needs one more input: **"is the DMA free?"** It should grant only when the answer is yes. Your TDM arbiter will need the same input.
+
+
+The waiting part is expected: queue 0 *should* wait while the DMA serves queue 1. The bug is what happens **after** the wait.
+
+**What should happen:**
+1. Queue 1's copy runs (~2,177 cycles).
+2. **Then queue 0's copy runs** (~288 cycles).
+3. Queue 0 is told "done" after both, about 2,450 cycles, and **its data is in GPU memory**.
+
+**What actually happens:**
+1. Queue 1's copy runs.
+2. Queue 0 sees queue 1's "done" pulse and treats it as its own.
+3. Queue 0 is told "done" at about 2,199 cycles, but **its copy never ran**. Its data was never moved.
+
+In the restaurant picture: your waiter is told "your order is in" while the kitchen is busy, and the kitchen never actually takes it. When the *other* table's meal is ready, your waiter tells you "your food is done", and you get no food.
+
+For a program that means: it asks the GPU to copy a buffer, the GPU reports "copied", and the program goes on to use data that **isn't there**. Wrong results, with no error. That's why it's a bug, separate from the timing leak.
+
+The check I suggested (giving run B's receiver a different destination) would show it directly: the data wouldn't be there.
+
+
+**Issue in Vortex?**
+
+Very likely yes, in the CP when it's built with more than one queue. Two caveats:
+
+- **It isn't fully confirmed yet.** The trace strongly shows it: the receiver is granted while the DMA is busy, there's only one "done", and the DMA never starts a second command. But the definitive proof is the data check I suggested, where run B's receiver copies to a fresh destination and the data turns out to be missing. Run that before you claim it in your write-up.
+- **It's hidden in the default build.** Vortex builds the CP with `NUM_QUEUES = 1`, where only one engine can ever ask for the DMA, so this never happens. It only shows up with two or more queues, which may be a configuration nobody has tested much. The engine's comment assumes only one engine waits at a time, which only holds for one queue.
+
+So the precise claim is: **with multiple queues, a DMA command issued while another queue's copy is in progress is reported complete but never executed.**
+
+**For your project:**
+- It's a real finding, and it strengthens the write-up: the shared-DMA path has both a timing leak and a correctness bug, and they come from the same flaw (the arbiter doesn't know whether the DMA is busy).
+- Your fix addresses both, if the new arbiter grants only when the DMA is idle.
+- Once you've confirmed it, you could report it to the Vortex maintainers as an issue on their GitHub. That's your decision, and it's optional for the class.
+
+
+**Fixes and prep for Defense**
+
+Yes, and it's a small change. It also prepares the ground for your TDM arbiter, which needs the same thing.
+
+**Root cause:** the DMA arbiter grants while the DMA is busy.
+**Fix:** only let queues bid for the DMA while it's idle.
+
+## Two edits in the real RTL (`hw/rtl/cp/`)
+
+**1. Let the DMA report when it's idle** ([VX_cp_dma.sv](hw/rtl/cp/VX_cp_dma.sv)):
+- add an output port next to `done`: `output logic idle,`
+- in the `always_comb` block at the bottom, next to `done = (state == S_DONE);`, add:
+  ```systemverilog
+      idle = (state == S_IDLE);
+  ```
+
+**2. Gate the arbiter's requests with it** ([VX_cp_core.sv](hw/rtl/cp/VX_cp_core.sv)):
+- declare a wire, e.g. next to `dma_done` (line 201): `logic dma_idle;`
+- connect it on the `u_dma` instance (around line 378): `.idle (dma_idle),`
+- change the request line at 288:
+  ```systemverilog
+      assign dma_valid[q] = bid_dma[q].valid && dma_idle;
+  ```
+
+**Why this works:** while the DMA is busy, the arbiter sees no requests, so it grants nobody. A waiting engine just stays in its "bidding" state. When the DMA returns to idle, the arbiter picks one of the waiting queues (round-robin), and only that queue gets the next "done". So the broadcast `done` becomes safe again, which is exactly the assumption in `VX_cp_engine.sv:125`.
+
+## What to expect when you rerun `cp_covert`
+
+- **Run B's receiver copy actually happens:** the data check with a fresh destination now says "arrived".
+- **Run B's receiver latency goes *up*,** to about 2,177 + 288 ≈ 2,450 cycles: it now waits for the sender's copy and then does its own.
+- **The leak is still there.** That's expected: this fixes **correctness**, not **isolation**. The receiver still waits for the sender.
+
+Then the TDM arbiter is the second fix, for isolation. It replaces the round-robin choice, and it will use the same `dma_idle` signal.
+
+**Order to work in:**
+1. Add the data check from my earlier message, and see it fail (proves the bug).
+2. Make the two edits, and see it pass.
+3. Commit this as its own change, e.g. `cp: grant the DMA only when it is idle`.
+4. Then start the TDM arbiter.
+
+The KMU, DCR and event arbiters next to it use the same pattern, so they may have the same issue. You don't need them for this project, but it's worth one sentence in your write-up.
