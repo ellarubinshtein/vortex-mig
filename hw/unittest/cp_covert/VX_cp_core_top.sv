@@ -17,7 +17,7 @@
 module VX_cp_core_top
   import VX_cp_pkg::*;
 #(
-  parameter int NUM_QUEUES = 1,
+  parameter int NUM_QUEUES = 2,
   parameter int ADDR_W     = 64,
   parameter int DATA_W     = 512,
   parameter int ID_W       = VX_CP_AXI_TID_WIDTH_C,

@@ -71,7 +71,7 @@ static void emit_nop_profiled(uint8_t* cl, uint64_t profile_slot) {
 }
 
 // ============================================================================
-// Synthetic AXI4 slave (memory model).
+// Synthetic AXI4 slave (memory model) -- for CPU
 // ============================================================================
 struct AxiSlave {
     static constexpr uint64_t MEM_BASE = 0x1000;
@@ -168,6 +168,103 @@ struct AxiSlave {
 };
 
 // ============================================================================
+// Synthetic AXI4 slave (memory model) -- for GPU
+// ============================================================================
+struct DevAxiSlave {
+    static constexpr uint64_t MEM_BASE = 0x10000000;
+    static constexpr int      MEM_SIZE = 1 << 20; // change from 16 KB to  1 MB
+    std::vector<uint8_t> mem = std::vector<uint8_t>(MEM_SIZE); // uint8_t mem[MEM_SIZE] = {0};
+
+    bool         r_inflight = false;
+    uint64_t     r_addr     = 0;
+    uint8_t      r_id       = 0;
+    uint8_t      r_len      = 0; // Added: beats in this read burst, minus 1
+    uint8_t      r_beat     = 0; // Added: which beat of the read burst we're sending now
+
+    bool         aw_taken   = false;
+    uint64_t     aw_addr    = 0;
+    uint8_t      aw_id      = 0;
+    uint8_t      aw_len     = 0; // Added: beats in this write burst, minus 1
+    uint8_t      w_beat     = 0; // Added: which beat of the write burst we're receiving
+    bool         b_pending  = false;
+    uint8_t      b_id       = 0;
+
+    void mem_write_cl(uint64_t addr, const uint8_t* src) {
+        for (int i = 0; i < 64; ++i) {
+            int64_t a = (int64_t)addr - (int64_t)MEM_BASE + i;
+            if (a >= 0 && a < MEM_SIZE) mem[a] = src[i];
+        }
+    }
+    void mem_read_cl(uint64_t addr, uint32_t* dst) const {
+        for (int w = 0; w < 16; ++w) {
+            uint32_t v = 0;
+            for (int b = 0; b < 4; ++b) {
+                int64_t a = (int64_t)addr - (int64_t)MEM_BASE + w*4 + b;
+                if (a >= 0 && a < MEM_SIZE) v |= (uint32_t)mem[a] << (8 * b);
+            }
+            dst[w] = v;
+        }
+    }
+    uint64_t mem_read64(uint64_t addr) const {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) {
+            int64_t a = (int64_t)addr - (int64_t)MEM_BASE + i;
+            if (a >= 0 && a < MEM_SIZE) v |= (uint64_t)mem[a] << (8 * i);
+        }
+        return v;
+    }
+
+    template <typename T>
+    void comb_drive(T* top) {
+        top->d_arready = !r_inflight;
+        top->d_rvalid = r_inflight;
+        top->d_rid    = r_id;
+        top->d_rlast  = (r_beat == r_len);
+        top->d_rresp  = 0;
+        if (r_inflight) {
+            mem_read_cl(r_addr + 64 * r_beat, vortex::VDataCast<uint32_t*, sizeof(top->d_rdata)>::get(top->d_rdata)); // r_addr addapted
+        }
+
+        top->d_awready = !aw_taken;
+        top->d_wready  = aw_taken && !b_pending;
+        top->d_bvalid  = b_pending;
+        top->d_bid     = b_id;
+        top->d_bresp   = 0;
+    }
+    template <typename T>
+    void posedge_update(T* top) {
+        if (top->d_arvalid && top->d_arready) { // Read Address (AR)
+            r_inflight = true; r_addr = top->d_araddr; r_id = top->d_arid;
+            r_len = top->d_arlen; // beats in this burst, minus 1
+            r_beat = 0; // start with the first beat
+        } else if (r_inflight && top->d_rvalid && top->d_rready) { // Read data (R)
+            if (r_beat == r_len) r_inflight = false; // last beat sent: burst done
+            else r_beat++; //go on to the next beat
+        }
+        if (top->d_awvalid && top->d_awready) { // Write address (AW)
+            aw_taken = true; aw_addr = top->d_awaddr; aw_id = top->d_awid;
+            aw_len = top->d_awlen;
+            w_beat = 0;
+        }
+        if (aw_taken && top->d_wvalid && top->d_wready) { // Write data (W)
+            uint64_t beat_addr = aw_addr + 64 * w_beat; // where this beat goes
+            for (int i = 0; i < 64; ++i) {                   // 64 bytes per beat
+                if (!((top->d_wstrb >> i) & 1)) continue;    // byte i not enabled: skip it
+                uint8_t byte = (uint8_t)(top->d_wdata[i / 4] >> (8 * (i % 4)));
+                int64_t a = (int64_t)beat_addr - (int64_t)MEM_BASE + i;
+                if (a >= 0 && a < MEM_SIZE) mem[a] = byte;
+            }
+            if (w_beat == aw_len) {                          // last beat: burst done
+                aw_taken = false; b_pending = true; b_id = aw_id;
+            } else {
+                w_beat++;
+            }
+        }
+        if (b_pending && top->d_bvalid && top->d_bready) b_pending = false;
+    }
+};
+
+// ============================================================================
 // Synthetic gpu_if model. Pulses dcr_req_ready always; pulses busy for
 // a few cycles after start. dcr_rsp is unused in this NOP test.
 // ============================================================================
@@ -188,26 +285,30 @@ struct GpuModel {
 };
 
 template <typename T>
-static void cycle(vl_simulator<T>& sim, AxiSlave& slave, GpuModel& gpu,
+static void cycle(vl_simulator<T>& sim, AxiSlave& slave, DevAxiSlave& dev, GpuModel& gpu,
                   uint64_t& tick) {
     auto* top = sim.operator->();
     slave.comb_drive(top);
     gpu.comb_drive(top);
+    dev.comb_drive(top); // Added
     top->eval();
     slave.comb_drive(top);
+    dev.comb_drive(top); // Added
     gpu.comb_drive(top);
     top->eval();
     slave.posedge_update(top);
+    dev.posedge_update(top); // Added
     gpu.posedge_update(top);
     tick = sim.step(tick, 2);
     slave.comb_drive(top);
+    dev.comb_drive(top); // Added
     gpu.comb_drive(top);
     top->eval();
 }
 
 // ---- AXI-Lite W and R helpers (drive the host control plane) ----
 template <typename T>
-static void axil_write(vl_simulator<T>& sim, AxiSlave& slave, GpuModel& gpu,
+static void axil_write(vl_simulator<T>& sim, AxiSlave& slave, DevAxiSlave& dev, GpuModel& gpu,
                        uint64_t& tick, uint16_t addr, uint32_t data) {
     // Drive AW + W + bready continuously; sample bvalid each cycle.
     sim->s_awvalid = 1; sim->s_awaddr = addr;
@@ -215,7 +316,7 @@ static void axil_write(vl_simulator<T>& sim, AxiSlave& slave, GpuModel& gpu,
     sim->s_bready  = 1;
     bool aw_done = false, w_done = false;
     for (int g = 0; g < 32; ++g) {
-        cycle(sim, slave, gpu, tick);
+        cycle(sim, slave, dev, gpu, tick);
         if (!aw_done && sim->s_awready) { aw_done = true; sim->s_awvalid = 0; }
         if (!w_done  && sim->s_wready)  { w_done  = true; sim->s_wvalid  = 0; }
         if (aw_done && w_done && sim->s_bvalid) {
@@ -227,7 +328,7 @@ static void axil_write(vl_simulator<T>& sim, AxiSlave& slave, GpuModel& gpu,
 }
 
 template <typename T>
-static uint32_t axil_read(vl_simulator<T>& sim, AxiSlave& slave, GpuModel& gpu,
+static uint32_t axil_read(vl_simulator<T>& sim, AxiSlave& slave, DevAxiSlave& dev, GpuModel& gpu,
                           uint64_t& tick, uint16_t addr) {
     // Drive AR and rready continuously; sample rvalid each cycle. When
     // rvalid + rready handshake, capture rdata and clear both.
@@ -236,7 +337,7 @@ static uint32_t axil_read(vl_simulator<T>& sim, AxiSlave& slave, GpuModel& gpu,
     bool ar_done = false;
     uint32_t captured = 0;
     for (int g = 0; g < 32; ++g) {
-        cycle(sim, slave, gpu, tick);
+        cycle(sim, slave, dev, gpu, tick);
         if (!ar_done && sim->s_arready) {
             ar_done = true;
             sim->s_arvalid = 0;
@@ -255,6 +356,7 @@ static uint32_t axil_read(vl_simulator<T>& sim, AxiSlave& slave, GpuModel& gpu,
 static constexpr uint16_t CP_CTRL          = 0x000;
 static constexpr uint16_t CP_DEV_CAPS      = 0x008;
 static constexpr uint16_t Q0_BASE          = 0x100;
+static constexpr uint16_t Q1_BASE          = 0x140;
 static constexpr uint16_t Q_RING_BASE_LO   = 0x00;
 static constexpr uint16_t Q_RING_BASE_HI   = 0x04;
 static constexpr uint16_t Q_CMPL_ADDR_LO   = 0x10;
@@ -271,6 +373,7 @@ int main(int argc, char** argv) {
     vl_simulator<VVX_cp_core_top> sim;
     uint64_t tick = 0;
     AxiSlave slave;
+    DevAxiSlave dev;
     GpuModel gpu;
 
     // Idle inputs before reset.
@@ -280,13 +383,13 @@ int main(int argc, char** argv) {
 
     // Sanity: CP_DEV_CAPS readable.
     {
-        uint32_t v = axil_read(sim, slave, gpu, tick, CP_DEV_CAPS);
-        EXPECT((v & 0xff) == 1, "DEV_CAPS NUM_QUEUES");
+        uint32_t v = axil_read(sim, slave, dev, gpu, tick, CP_DEV_CAPS);
+        EXPECT((v & 0xff) == 2, "DEV_CAPS NUM_QUEUES");
     }
 
     // ----- Seed memory: a single NOP+F_PROFILE at ring_base -----
     constexpr uint64_t RING_BASE = AxiSlave::MEM_BASE;
-    constexpr uint64_t CMPL_ADDR = AxiSlave::MEM_BASE + 0x200;
+    constexpr uint64_t CMPL_ADDR = AxiSlave::MEM_BASE + 0x2000;
     {
         uint8_t cl[64];
         emit_nop_profiled(cl, /*profile_slot=*/0xCAFEBABEull);
@@ -300,30 +403,30 @@ int main(int argc, char** argv) {
     }
 
     // ----- Program the queue regs -----
-    axil_write(sim, slave, gpu, tick, Q0_BASE + Q_RING_BASE_LO,
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_BASE_LO,
                (uint32_t)(RING_BASE & 0xffffffffu));
-    axil_write(sim, slave, gpu, tick, Q0_BASE + Q_RING_BASE_HI,
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_BASE_HI,
                (uint32_t)(RING_BASE >> 32));
-    axil_write(sim, slave, gpu, tick, Q0_BASE + Q_CMPL_ADDR_LO,
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CMPL_ADDR_LO,
                (uint32_t)(CMPL_ADDR & 0xffffffffu));
-    axil_write(sim, slave, gpu, tick, Q0_BASE + Q_CMPL_ADDR_HI,
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CMPL_ADDR_HI,
                (uint32_t)(CMPL_ADDR >> 32));
-    axil_write(sim, slave, gpu, tick, Q0_BASE + Q_RING_SIZE_LOG2, 12);
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_SIZE_LOG2, 12);
     // Q_CONTROL: enable=1, profile_en=1, prio=2.
-    axil_write(sim, slave, gpu, tick, Q0_BASE + Q_CONTROL,
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CONTROL,
                1u | (2u << 2) | (1u << 4));
     // CP_CTRL.enable_global = 1
-    axil_write(sim, slave, gpu, tick, CP_CTRL, 1);
+    axil_write(sim, slave, dev, gpu, tick, CP_CTRL, 1);
 
     // ----- Ring the doorbell: Q_TAIL_LO=64, then Q_TAIL_HI=0 (commit). -----
-    axil_write(sim, slave, gpu, tick, Q0_BASE + Q_TAIL_LO, 64);
-    axil_write(sim, slave, gpu, tick, Q0_BASE + Q_TAIL_HI, 0);
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_TAIL_LO, 64);
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_TAIL_HI, 0);
 
     // Verify the registers were programmed before waiting.
     {
-        uint32_t rb_lo = axil_read(sim, slave, gpu, tick, Q0_BASE + Q_RING_BASE_LO);
-        uint32_t ctrl  = axil_read(sim, slave, gpu, tick, Q0_BASE + Q_CONTROL);
-        uint32_t cp    = axil_read(sim, slave, gpu, tick, CP_CTRL);
+        uint32_t rb_lo = axil_read(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_BASE_LO);
+        uint32_t ctrl  = axil_read(sim, slave, dev, gpu, tick, Q0_BASE + Q_CONTROL);
+        uint32_t cp    = axil_read(sim, slave, dev, gpu, tick, CP_CTRL);
         std::fprintf(stderr, "[verify] ring_base_lo=0x%x q_ctrl=0x%x cp_ctrl=0x%x dbg_enabled=%d dbg_tail=0x%lx\n",
                      rb_lo, ctrl, cp, sim->dbg_q0_enabled, (unsigned long)sim->dbg_q0_tail);
     }
@@ -335,7 +438,7 @@ int main(int argc, char** argv) {
     // CMPL_ADDR with 0xFF...FF so any new write changes it.
     bool got = false;
     for (int g = 0; g < 500 && !got; ++g) {
-        cycle(sim, slave, gpu, tick);
+        cycle(sim, slave, dev, gpu, tick);
         if (slave.mem_read64(CMPL_ADDR) != 0xFFFFFFFFFFFFFFFFull) got = true;
     }
     EXPECT(got, "completion never wrote seqnum to cmpl_addr within 500 cycles");
@@ -344,6 +447,125 @@ int main(int argc, char** argv) {
     // The old expectation here was 0 -- this test verified the off-by-one.
     EXPECT(seq == 1, "completion wrote wrong seqnum");
 
+    // ----- DMA: CMD_MEM_WRITE, host -> device -----
+    constexpr uint64_t DMA_SRC   = AxiSlave::MEM_BASE + 0x10000;     // in host memory
+    constexpr uint64_t DMA_DST   = DevAxiSlave::MEM_BASE + 0x2000;   // in device memory
+    constexpr uint64_t DMA_BYTES = 8 * 1024;                         // 8 KB = two 4 KB bursts
+    {
+        // 1. Fill the source with a pattern that differs in every byte.
+        for (uint64_t i = 0; i < DMA_BYTES; ++i)
+            slave.mem[DMA_SRC - AxiSlave::MEM_BASE + i] = (uint8_t)(i * 7 + (i >> 6));
+
+        // 2. Build the command in a 64-byte ring line.
+        uint8_t cl[64] = {0};
+        cl[0] = 0x01;                                   // opcode = CMD_MEM_WRITE
+        //   cl[1..3] = 0                               // flags, reserved
+        uint64_t args[3] = { DMA_DST, DMA_SRC, DMA_BYTES };  // arg0, arg1, arg2
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 8; ++b)
+                cl[4 + 8 * a + b] = (uint8_t)(args[a] >> (8 * b));   // little-endian
+        slave.mem_write_cl(RING_BASE + 64, cl);         // 2nd line of the ring
+
+        // 3. Ring the doorbell: the ring now holds 128 bytes.
+        axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_TAIL_LO, 128);
+        axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_TAIL_HI, 0);
+
+        // 4. Count cycles until the completion line says 2 commands retired.
+        uint64_t lat = 0;
+        while (slave.mem_read64(CMPL_ADDR) != 2) {
+            cycle(sim, slave, dev, gpu, tick);
+            EXPECT(++lat < 20000, "DMA never completed");
+        }
+
+        // 5. Device memory must equal the source.
+        for (uint64_t i = 0; i < DMA_BYTES; ++i)
+            EXPECT(dev.mem[DMA_DST - DevAxiSlave::MEM_BASE + i] ==
+                   slave.mem[DMA_SRC - AxiSlave::MEM_BASE + i], "DMA data mismatch");
+
+        std::printf("[dma] %llu bytes copied in %llu cycles\n",
+                    (unsigned long long)DMA_BYTES, (unsigned long long)lat);
+    }
+
+        // ----- Queue 1: set it up and check it runs one NOP -----
+    constexpr uint64_t RING1_BASE = AxiSlave::MEM_BASE + 0x4000;   // queue 1's command list
+    constexpr uint64_t CMPL1_ADDR = AxiSlave::MEM_BASE + 0x6000;   // queue 1's "done" slot
+    {
+        // 1. Put a NOP in queue 1's ring, and mark its completion slot as "not written yet".
+        uint8_t cl[64];
+        emit_nop_profiled(cl, /*profile_slot=*/0xCAFEBABEull);
+        slave.mem_write_cl(RING1_BASE, cl);
+        for (int i = 0; i < 8; ++i)
+            slave.mem[CMPL1_ADDR - AxiSlave::MEM_BASE + i] = 0xFF;
+
+        // 2. Tell the CP about queue 1 (same registers as queue 0, base 0x140).
+        axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_RING_BASE_LO, (uint32_t)RING1_BASE);
+        axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_RING_BASE_HI, (uint32_t)(RING1_BASE >> 32));
+        axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_CMPL_ADDR_LO, (uint32_t)CMPL1_ADDR);
+        axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_CMPL_ADDR_HI, (uint32_t)(CMPL1_ADDR >> 32));
+        axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_RING_SIZE_LOG2, 12);
+        axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_CONTROL, 1u | (2u << 2) | (1u << 4));
+
+        // 3. Ring queue 1's doorbell: one 64-byte line of commands.
+        axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_TAIL_LO, 64);
+        axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_TAIL_HI, 0);
+
+        // 4. Wait until queue 1 reports 1 command done.
+        uint64_t c = 0;
+        while (slave.mem_read64(CMPL1_ADDR) != 1) {
+            cycle(sim, slave, dev, gpu, tick);
+            EXPECT(++c < 2000, "queue 1 never completed its NOP");
+        }
+        std::printf("[q1] NOP retired on queue 1 in %llu cycles\n", (unsigned long long)c);
+    }
+
+        // ===== Stage 3: does queue 1 (sender) slow down queue 0 (receiver)? =====
+    {
+        constexpr uint64_t ATK_SRC   = AxiSlave::MEM_BASE + 0x20000;     // sender's data (host)
+        constexpr uint64_t ATK_DST   = DevAxiSlave::MEM_BASE + 0x20000;  // sender's destination (device)
+        constexpr uint64_t ATK_BYTES = 64 * 1024;                        // big copy: keeps the DMA busy
+
+        uint64_t q0_tail = 128, q1_tail = 64;   // bytes already used in each ring
+        uint64_t q0_seq  = 2,   q1_seq  = 1;    // commands already finished on each queue
+
+        // Write one MEM_WRITE into a queue's ring and ring that queue's doorbell.
+        auto send_copy = [&](uint16_t qbase, uint64_t ring, uint64_t& tail,
+                             uint64_t dst, uint64_t src, uint64_t size) {
+            uint8_t cl[64] = {0};
+            cl[0] = 0x01;                                    // CMD_MEM_WRITE
+            uint64_t args[3] = { dst, src, size };
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 8; ++b)
+                    cl[4 + 8 * a + b] = (uint8_t)(args[a] >> (8 * b));
+            slave.mem_write_cl(ring + (tail % 4096), cl);    // next free line in the 4 KB ring
+            tail += 64;
+            axil_write(sim, slave, dev, gpu, tick, qbase + Q_TAIL_LO, (uint32_t)tail);
+            axil_write(sim, slave, dev, gpu, tick, qbase + Q_TAIL_HI, (uint32_t)(tail >> 32));
+        };
+
+        // Tick the clock until a queue's completion slot reaches `seq`; return the cycles waited.
+        auto wait_done = [&](uint64_t cmpl, uint64_t seq) {
+            uint64_t c = 0;
+            while (slave.mem_read64(cmpl) != seq) {
+                cycle(sim, slave, dev, gpu, tick);
+                EXPECT(++c < 100000, "command never completed");
+            }
+            return c;
+        };
+
+        // Run A: sender idle.
+        send_copy(Q0_BASE, RING_BASE, q0_tail, DMA_DST, DMA_SRC, DMA_BYTES);
+        uint64_t lat_idle = wait_done(CMPL_ADDR, ++q0_seq);
+
+        // Run B: sender starts a big copy, then the reciever sends the same copy as in run A.
+        send_copy(Q1_BASE, RING1_BASE, q1_tail, ATK_DST, ATK_SRC, ATK_BYTES);
+        send_copy(Q0_BASE, RING_BASE,  q0_tail, DMA_DST, DMA_SRC, DMA_BYTES);
+        uint64_t lat_busy = wait_done(CMPL_ADDR, ++q0_seq);
+        wait_done(CMPL1_ADDR, ++q1_seq);                     // let the attacker finish too
+
+        std::printf("[leak] reciever latency: sender idle = %llu cycles, sender busy = %llu cycles\n",
+                    (unsigned long long)lat_idle, (unsigned long long)lat_busy);
+    }
+    
     // ----- Q_CONTROL.reset actually clears the queue -----
     //
     // The counters used to survive everything: q_reset_pulse was decoded in
@@ -353,18 +575,18 @@ int main(int argc, char** argv) {
     // new queue silently never ran.
     {
         // The command above retired, so the queue has advanced.
-        uint32_t seq_before = axil_read(sim, slave, gpu, tick, Q0_BASE + Q_SEQNUM);
+        uint32_t seq_before = axil_read(sim, slave, dev, gpu, tick, Q0_BASE + Q_SEQNUM);
         EXPECT(seq_before != 0, "queue should have advanced before the reset");
 
         // Pulse Q_CONTROL.reset (bit 1). The hardware latches it and applies
         // the clear once the CPE has drained to idle, so give it time.
-        axil_write(sim, slave, gpu, tick, Q0_BASE + Q_CONTROL, 0x2);
-        for (int i = 0; i < 200; ++i) cycle(sim, slave, gpu, tick);
+        axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CONTROL, 0x2);
+        for (int i = 0; i < 200; ++i) cycle(sim, slave, dev, gpu, tick);
 
-        uint32_t seq_after  = axil_read(sim, slave, gpu, tick, Q0_BASE + Q_SEQNUM);
-        uint32_t head_after = axil_read(sim, slave, gpu, tick, Q0_BASE + Q_HEAD_LO);
-        uint32_t tail_after = axil_read(sim, slave, gpu, tick, Q0_BASE + Q_TAIL_LO);
-        uint32_t ctrl_after = axil_read(sim, slave, gpu, tick, Q0_BASE + Q_CONTROL);
+        uint32_t seq_after  = axil_read(sim, slave, dev, gpu, tick, Q0_BASE + Q_SEQNUM);
+        uint32_t head_after = axil_read(sim, slave, dev, gpu, tick, Q0_BASE + Q_HEAD_LO);
+        uint32_t tail_after = axil_read(sim, slave, dev, gpu, tick, Q0_BASE + Q_TAIL_LO);
+        uint32_t ctrl_after = axil_read(sim, slave, dev, gpu, tick, Q0_BASE + Q_CONTROL);
 
         std::fprintf(stderr,
             "[reset] seqnum %u -> %u, head=0x%x tail=0x%x ctrl=0x%x\n",
