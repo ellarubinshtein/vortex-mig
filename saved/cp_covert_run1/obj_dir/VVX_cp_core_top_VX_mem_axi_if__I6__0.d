@@ -1,0 +1,2 @@
+VVX_cp_core_top_VX_mem_axi_if__I6__0.o: \
+ VVX_cp_core_top_VX_mem_axi_if__I6__0.cpp VVX_cp_core_top__pch.h
