@@ -80,6 +80,7 @@ module VX_cp_dma
   input  wire                       grant,
   input  cmd_t                      cmd,
   output logic                      done,
+  output logic                      idle, // ready to accept new command (changed for attack)
 
   // CP_SATP: page-table root for the device operands (0 or bare: physical).
   input  wire [63:0]                satp,
@@ -396,6 +397,7 @@ module VX_cp_dma
     axi_dev.bready   = wr_bready  & ~wr_to_host;
 
     done = (state == S_DONE);
+    idle = (state == S_IDLE); // added to fix bug
   end
 
   // Sanity / unused.

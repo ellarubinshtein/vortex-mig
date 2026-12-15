@@ -199,6 +199,7 @@ module VX_cp_core
 
   // Shared-resource done pulses.
   logic launch_done, dma_done, dcr_done, event_done;
+  logic dma_idle;
 
   // Per-CPE AXI sub-master ports (fetch is the only AXI user per CPE).
   VX_mem_axi_if #(.ADDR_W(ADDR_W), .DATA_W(DATA_W), .ID_W(ID_W))
@@ -285,7 +286,7 @@ module VX_cp_core
       assign kmu_cmd[q]       = bid_kmu[q].cmd;
       assign bid_kmu[q].grant = kmu_grant[q];
 
-      assign dma_valid[q]     = bid_dma[q].valid;
+      assign dma_valid[q]     = bid_dma[q].valid && dma_idle; // fixed bug
       assign dma_prio[q]      = bid_dma[q].priority_;
       assign dma_cmd[q]       = bid_dma[q].cmd;
       assign bid_dma[q].grant = dma_grant[q];
@@ -383,7 +384,8 @@ module VX_cp_core
     .done     (dma_done),
     .satp     (cp_satp),
     .axi_host (dma_host_axi),
-    .axi_dev  (dma_dev_axi)
+    .axi_dev  (dma_dev_axi),
+    .idle     (dma_idle)
   );
 
   // ----- Event unit (CMD_EVENT_SIGNAL / CMD_EVENT_WAIT) -----
