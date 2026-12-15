@@ -395,7 +395,7 @@ int main(int argc, char** argv) {
     {
         uint8_t cl[64];
         emit_nop_profiled(cl, /*profile_slot=*/0xCAFEBABEull);
-        slave.mem_write_cl(RING_BASE, cl);
+        slave.mem_write_cl(RING0_BASE, cl);
         // Seed the cmpl slot with 0xFF...FF so we can detect a write of
         // seqnum=0 (the first retired command writes 0; the increment
         // happens at the retire posedge so retire_seqnum is the pre-
@@ -409,22 +409,20 @@ int main(int argc, char** argv) {
     axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_BASE_HI, (uint32_t)(RING0_BASE >> 32));
     axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CMPL_ADDR_LO, (uint32_t)(CMPL0_ADDR & 0xffffffffu));
     axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CMPL_ADDR_HI, (uint32_t)(CMPL0_ADDR >> 32));
-    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_SIZE_LOG2, 12);
-    // Q_CONTROL: enable=1, profile_en=1, prio=2.
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_SIZE_LOG2, 12); // Q_CONTROL: enable=1, profile_en=1, prio=2.
     axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CONTROL, 1u | (2u << 2) | (1u << 4));
-    // CP_CTRL.enable_global = 1
-    axil_write(sim, slave, dev, gpu, tick, CP_CTRL, 1);
+    axil_write(sim, slave, dev, gpu, tick, CP_CTRL, 1);  // turns on the CP for all queues
 
     // ----- Ring the doorbell: Q_TAIL_LO=64, then Q_TAIL_HI=0 (commit). -----
     axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_TAIL_LO, 64);
     axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_TAIL_HI, 0);
 
-    // Verify the registers were programmed before waiting.
+    // Verify the registers were programmed before waiting -- debugging stage
     {
         uint32_t rb_lo = axil_read(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_BASE_LO);
         uint32_t ctrl  = axil_read(sim, slave, dev, gpu, tick, Q0_BASE + Q_CONTROL);
         uint32_t cp    = axil_read(sim, slave, dev, gpu, tick, CP_CTRL);
-        std::fprintf(stderr, "[verify] ring_base_lo=0x%x q_ctrl=0x%x cp_ctrl=0x%x dbg_enabled=%d dbg_tail=0x%lx\n",
+        std::fprintf(stderr, "[verify q0 setup] ring_base_lo=0x%x q_ctrl=0x%x cp_ctrl=0x%x dbg_enabled=%d dbg_tail=0x%lx\n",
                      rb_lo, ctrl, cp, sim->dbg_q0_enabled, (unsigned long)sim->dbg_q0_tail);
     }
 
@@ -436,18 +434,18 @@ int main(int argc, char** argv) {
     bool got = false;
     for (int g = 0; g < 500 && !got; ++g) {
         cycle(sim, slave, dev, gpu, tick);
-        if (slave.mem_read64(CMPL_ADDR) != 0xFFFFFFFFFFFFFFFFull) got = true;
+        if (slave.mem_read64(CMPL0_ADDR) != 0xFFFFFFFFFFFFFFFFull) got = true;
     }
     EXPECT(got, "completion never wrote seqnum to cmpl_addr within 500 cycles");
-    uint64_t seq = slave.mem_read64(CMPL_ADDR);
+    uint64_t seq = slave.mem_read64(CMPL0_ADDR);
     // One command retired => the line reads 1, exactly what Q_SEQNUM reads.
     // The old expectation here was 0 -- this test verified the off-by-one.
     EXPECT(seq == 1, "completion wrote wrong seqnum");
 
-    // ----- First test, DMA: CMD_MEM_WRITE, host -> device -----
-    constexpr uint64_t DMA_SRC   = AxiSlave::MEM_BASE + 0x10000;     // in host memory
-    constexpr uint64_t DMA_DST   = DevAxiSlave::MEM_BASE + 0x2000;   // in device memory
-    constexpr uint64_t DMA_BYTES = 8 * 1024;                         // 8 KB = two 4 KB bursts
+    // ----- First test -- DMA test: CMD_MEM_WRITE, host -> device by reciever -----
+    constexpr uint64_t DMA_SRC   = AxiSlave::MEM_BASE + 0x10000;     // address to copy from (in host mem)
+    constexpr uint64_t DMA_DST   = DevAxiSlave::MEM_BASE + 0x2000;   // address to copy to (in device mem)
+    constexpr uint64_t DMA_BYTES = 8 * 1024;                         // how much is copies (8 KB = two 4 KB bursts)
     {
         // 1. Fill the source with a pattern that differs in every byte.
         for (uint64_t i = 0; i < DMA_BYTES; ++i)
@@ -456,12 +454,12 @@ int main(int argc, char** argv) {
         // 2. Build the command in a 64-byte ring line.
         uint8_t cl[64] = {0};
         cl[0] = 0x01;                                   // opcode = CMD_MEM_WRITE
-        //   cl[1..3] = 0                               // flags, reserved
+        //   cl[2] = 0                               // flags, reserved
         uint64_t args[3] = { DMA_DST, DMA_SRC, DMA_BYTES };  // arg0, arg1, arg2
         for (int a = 0; a < 3; ++a)
             for (int b = 0; b < 8; ++b)
                 cl[4 + 8 * a + b] = (uint8_t)(args[a] >> (8 * b));   // little-endian
-        slave.mem_write_cl(RING_BASE + 64, cl);         // 2nd line of the ring
+        slave.mem_write_cl(RING0_BASE + 64, cl);         // 2nd line of the ring
 
         // 3. Ring the doorbell: the ring now holds 128 bytes.
         axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_TAIL_LO, 128);
@@ -469,7 +467,7 @@ int main(int argc, char** argv) {
 
         // 4. Count cycles until the completion line says 2 commands retired.
         uint64_t lat = 0;
-        while (slave.mem_read64(CMPL_ADDR) != 2) {
+        while (slave.mem_read64(CMPL0_ADDR) != 2) {
             cycle(sim, slave, dev, gpu, tick);
             EXPECT(++lat < 20000, "DMA never completed");
         }
@@ -479,7 +477,7 @@ int main(int argc, char** argv) {
             EXPECT(dev.mem[DMA_DST - DevAxiSlave::MEM_BASE + i] ==
                    slave.mem[DMA_SRC - AxiSlave::MEM_BASE + i], "DMA data mismatch");
 
-        std::printf("[dma] %llu bytes copied in %llu cycles\n",
+        std::printf("[dma q0 test] %llu bytes copied in %llu cycles\n",
                     (unsigned long long)DMA_BYTES, (unsigned long long)lat);
     }
 
@@ -494,7 +492,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 8; ++i)
             slave.mem[CMPL1_ADDR - AxiSlave::MEM_BASE + i] = 0xFF;
 
-        // 2. Tell the CP about queue 1 (same registers as queue 0, base 0x140).
+        // 2. Tell the CP about queue 1.
         axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_RING_BASE_LO, (uint32_t)RING1_BASE);
         axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_RING_BASE_HI, (uint32_t)(RING1_BASE >> 32));
         axil_write(sim, slave, dev, gpu, tick, Q1_BASE + Q_CMPL_ADDR_LO, (uint32_t)CMPL1_ADDR);
@@ -512,7 +510,7 @@ int main(int argc, char** argv) {
             cycle(sim, slave, dev, gpu, tick);
             EXPECT(++c < 2000, "queue 1 never completed its NOP");
         }
-        std::printf("[q1] NOP retired on queue 1 in %llu cycles\n", (unsigned long long)c);
+        std::printf("[q1 NOP test] NOP retired on queue 1 in %llu cycles\n", (unsigned long long)c);
     }
 
         // ===== Covert channel attack test =====
@@ -520,6 +518,12 @@ int main(int argc, char** argv) {
         constexpr uint64_t ATK_SRC   = AxiSlave::MEM_BASE + 0x20000;     // sender's data (host)
         constexpr uint64_t ATK_DST   = DevAxiSlave::MEM_BASE + 0x20000;  // sender's destination (device)
         constexpr uint64_t ATK_BYTES = 64 * 1024;                        // big copy: keeps the DMA busy
+
+        constexpr uint64_t DST_A = DevAxiSlave::MEM_BASE + 0x6000;       // run A receiver dest (8 KB)
+        constexpr uint64_t DST_B = DevAxiSlave::MEM_BASE + 0x8000;       // run B receiver dest (8 KB)
+
+        for (uint64_t i = 0; i < ATK_BYTES; ++i)
+            slave.mem[ATK_SRC - AxiSlave::MEM_BASE + i] = (uint8_t)(i * 13 + (i >> 6) + 1);
 
         uint64_t q0_tail = 128, q1_tail = 64;   // bytes already used in each ring
         uint64_t q0_seq  = 2,   q1_seq  = 1;    // commands already finished on each queue
@@ -549,18 +553,30 @@ int main(int argc, char** argv) {
             return c;
         };
 
-        // Run A: sender idle.
-        send_copy(Q0_BASE, RING_BASE, q0_tail, DMA_DST, DMA_SRC, DMA_BYTES);
-        uint64_t lat_idle = wait_done(CMPL_ADDR, ++q0_seq);
+        auto copied = [&](uint64_t dst, uint64_t src, uint64_t n) {
+            for (uint64_t i = 0; i < n; ++i)
+                if (dev.mem[dst - DevAxiSlave::MEM_BASE + i] != slave.mem[src - AxiSlave::MEM_BASE + i])
+                    return false;
+            return true;
+        };
 
-        // Run B: sender starts a big copy, then the reciever sends the same copy as in run A.
+        // Run A: sender (q1) idle, reciever (q0) does a small copy
+        send_copy(Q0_BASE, RING0_BASE, q0_tail, DST_A, DMA_SRC, DMA_BYTES);
+        uint64_t lat_idle = wait_done(CMPL0_ADDR, ++q0_seq);
+
+        // Run B: sender (q1) starts a big copy, then the reciever (q0) sends another small copy.
         send_copy(Q1_BASE, RING1_BASE, q1_tail, ATK_DST, ATK_SRC, ATK_BYTES);
-        send_copy(Q0_BASE, RING_BASE,  q0_tail, DMA_DST, DMA_SRC, DMA_BYTES);
-        uint64_t lat_busy = wait_done(CMPL_ADDR, ++q0_seq);
+        send_copy(Q0_BASE, RING0_BASE,  q0_tail, DST_B, DMA_SRC, DMA_BYTES);
+        uint64_t lat_busy = wait_done(CMPL0_ADDR, ++q0_seq);
         wait_done(CMPL1_ADDR, ++q1_seq);                     // let the attacker finish too
 
-        std::printf("[leak] reciever latency: sender idle = %llu cycles, sender busy = %llu cycles\n",
+        std::printf("[leakage] reciever latency: sender idle = %llu cycles, sender busy = %llu cycles\n",
                     (unsigned long long)lat_idle, (unsigned long long)lat_busy);
+
+        std::printf("[check] run A receiver %s | run B sender %s, receiver %s\n",
+                    copied(DST_A,   DMA_SRC, DMA_BYTES) ? "arrived" : "MISSING",
+                    copied(ATK_DST, ATK_SRC, ATK_BYTES) ? "arrived" : "MISSING",
+                    copied(DST_B,   DMA_SRC, DMA_BYTES) ? "arrived" : "MISSING");
     }
     
     // ----- Q_CONTROL.reset actually clears the queue -----
