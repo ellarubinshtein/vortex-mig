@@ -77,20 +77,22 @@ struct AxiSlave {
     static constexpr uint64_t MEM_BASE = 0x1000;
     static constexpr int      MEM_SIZE = 1 << 20; // change from 16 KB to  1 MB
     std::vector<uint8_t> mem = std::vector<uint8_t>(MEM_SIZE); // uint8_t mem[MEM_SIZE] = {0};
+    
+    // read state: the cp asked to read
+    bool         r_inflight = false;  // busy answering another read
+    uint64_t     r_addr     = 0;      // burst start address
+    uint8_t      r_id       = 0;      // request ID
+    uint8_t      r_len      = 0;      // Added: # of beats (-1)
+    uint8_t      r_beat     = 0;      // Added: which beat we're sending now
 
-    bool         r_inflight = false;
-    uint64_t     r_addr     = 0;
-    uint8_t      r_id       = 0;
-    uint8_t      r_len      = 0; // Added: beats in this read burst, minus 1
-    uint8_t      r_beat     = 0; // Added: which beat of the read burst we're sending now
-
-    bool         aw_taken   = false;
-    uint64_t     aw_addr    = 0;
-    uint8_t      aw_id      = 0;
-    uint8_t      aw_len     = 0; // Added: beats in this write burst, minus 1
-    uint8_t      w_beat     = 0; // Added: which beat of the write burst we're receiving
-    bool         b_pending  = false;
-    uint8_t      b_id       = 0;
+    // write state: the cp asked to write
+    bool         aw_taken   = false;  // waiting on a write's data
+    uint64_t     aw_addr    = 0;      // write start address
+    uint8_t      aw_id      = 0;      // request ID
+    uint8_t      aw_len     = 0;      // Added: # of beats (-1)
+    uint8_t      w_beat     = 0;      // Added: which beat we're sending now
+    bool         b_pending  = false;  // write complete, I owe the CP 'write done' response
+    uint8_t      b_id       = 0;      // ID to send back with the response
 
     void mem_write_cl(uint64_t addr, const uint8_t* src) {
         for (int i = 0; i < 64; ++i) {
@@ -272,15 +274,15 @@ struct GpuModel {
     int busy_cnt = 0;
     template <typename T>
     void comb_drive(T* top) {
-        top->gpu_dcr_req_ready = 1;
-        top->gpu_dcr_rsp_valid = 0;
+        top->gpu_dcr_req_ready = 1;     // accepting setting writes to gpu
+        top->gpu_dcr_rsp_valid = 0;     // never sending data back from gpu
         top->gpu_dcr_rsp_data  = 0;
-        top->gpu_busy = (busy_cnt > 0);
+        top->gpu_busy = (busy_cnt > 0); // gpu is running a kernel
     }
     template <typename T>
     void posedge_update(T* top) {
-        if (top->gpu_start) busy_cnt = 4;
-        else if (busy_cnt > 0) busy_cnt--;
+        if (top->gpu_start) busy_cnt = 4; // if gpu starts it is busy for 4 cycles
+        else if (busy_cnt > 0) busy_cnt--; // otherwise count down
     }
 };
 
@@ -387,9 +389,9 @@ int main(int argc, char** argv) {
         EXPECT((v & 0xff) == 2, "DEV_CAPS NUM_QUEUES");
     }
 
-    // ----- Seed memory: a single NOP+F_PROFILE at ring_base -----
-    constexpr uint64_t RING_BASE = AxiSlave::MEM_BASE;
-    constexpr uint64_t CMPL_ADDR = AxiSlave::MEM_BASE + 0x2000;
+    // ----- Queue 0 setup + NOP ------
+    constexpr uint64_t RING0_BASE = AxiSlave::MEM_BASE;
+    constexpr uint64_t CMPL0_ADDR = AxiSlave::MEM_BASE + 0x2000;
     {
         uint8_t cl[64];
         emit_nop_profiled(cl, /*profile_slot=*/0xCAFEBABEull);
@@ -399,22 +401,17 @@ int main(int argc, char** argv) {
         // happens at the retire posedge so retire_seqnum is the pre-
         // increment value).
         for (int i = 0; i < 8; ++i)
-            slave.mem[CMPL_ADDR - AxiSlave::MEM_BASE + i] = 0xFF;
+            slave.mem[CMPL0_ADDR - AxiSlave::MEM_BASE + i] = 0xFF;
     }
 
     // ----- Program the queue regs -----
-    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_BASE_LO,
-               (uint32_t)(RING_BASE & 0xffffffffu));
-    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_BASE_HI,
-               (uint32_t)(RING_BASE >> 32));
-    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CMPL_ADDR_LO,
-               (uint32_t)(CMPL_ADDR & 0xffffffffu));
-    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CMPL_ADDR_HI,
-               (uint32_t)(CMPL_ADDR >> 32));
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_BASE_LO, (uint32_t)(RING0_BASE & 0xffffffffu));
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_BASE_HI, (uint32_t)(RING0_BASE >> 32));
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CMPL_ADDR_LO, (uint32_t)(CMPL0_ADDR & 0xffffffffu));
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CMPL_ADDR_HI, (uint32_t)(CMPL0_ADDR >> 32));
     axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_RING_SIZE_LOG2, 12);
     // Q_CONTROL: enable=1, profile_en=1, prio=2.
-    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CONTROL,
-               1u | (2u << 2) | (1u << 4));
+    axil_write(sim, slave, dev, gpu, tick, Q0_BASE + Q_CONTROL, 1u | (2u << 2) | (1u << 4));
     // CP_CTRL.enable_global = 1
     axil_write(sim, slave, dev, gpu, tick, CP_CTRL, 1);
 
@@ -447,7 +444,7 @@ int main(int argc, char** argv) {
     // The old expectation here was 0 -- this test verified the off-by-one.
     EXPECT(seq == 1, "completion wrote wrong seqnum");
 
-    // ----- DMA: CMD_MEM_WRITE, host -> device -----
+    // ----- First test, DMA: CMD_MEM_WRITE, host -> device -----
     constexpr uint64_t DMA_SRC   = AxiSlave::MEM_BASE + 0x10000;     // in host memory
     constexpr uint64_t DMA_DST   = DevAxiSlave::MEM_BASE + 0x2000;   // in device memory
     constexpr uint64_t DMA_BYTES = 8 * 1024;                         // 8 KB = two 4 KB bursts
@@ -486,7 +483,7 @@ int main(int argc, char** argv) {
                     (unsigned long long)DMA_BYTES, (unsigned long long)lat);
     }
 
-        // ----- Queue 1: set it up and check it runs one NOP -----
+    // ----- Queue 1 setup + NOP -----
     constexpr uint64_t RING1_BASE = AxiSlave::MEM_BASE + 0x4000;   // queue 1's command list
     constexpr uint64_t CMPL1_ADDR = AxiSlave::MEM_BASE + 0x6000;   // queue 1's "done" slot
     {
@@ -518,7 +515,7 @@ int main(int argc, char** argv) {
         std::printf("[q1] NOP retired on queue 1 in %llu cycles\n", (unsigned long long)c);
     }
 
-        // ===== Stage 3: does queue 1 (sender) slow down queue 0 (receiver)? =====
+        // ===== Covert channel attack test =====
     {
         constexpr uint64_t ATK_SRC   = AxiSlave::MEM_BASE + 0x20000;     // sender's data (host)
         constexpr uint64_t ATK_DST   = DevAxiSlave::MEM_BASE + 0x20000;  // sender's destination (device)
