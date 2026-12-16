@@ -83,7 +83,12 @@ module VX_cp_core
   parameter int ID_W       = VX_CP_AXI_TID_WIDTH_C,
   parameter int AXIL_AW    = 16,
   // axi_dev enters the last-level cache's client slot instead of memory.
-  parameter int DMA_LLC_CLIENT = 0
+  parameter int DMA_LLC_CLIENT = 0,
+  // DMA arbitration between queues: 0 = round-robin, 1 = TDM (fixed time
+  // slots per queue; isolates queues' DMA timing, see VX_cp_tdm_arbiter).
+  parameter int DMA_ARB_TDM      = 0,
+  // TDM slot length in cycles. Every DMA command must finish within one slot.
+  parameter int DMA_TDM_SLOT_LEN = 320
 )(
   input  wire                       clk,
   input  wire                       reset,
@@ -307,10 +312,19 @@ module VX_cp_core
     .clk(clk), .reset(reset),
     .bid_valid(kmu_valid), .bid_priority(kmu_prio), .bid_grant(kmu_grant)
   );
-  VX_cp_arbiter #(.N(NUM_QUEUES)) u_arb_dma (
-    .clk(clk), .reset(reset),
-    .bid_valid(dma_valid), .bid_priority(dma_prio), .bid_grant(dma_grant)
-  );
+  if (DMA_ARB_TDM != 0) begin : g_arb_dma_tdm
+    VX_cp_tdm_arbiter #(.N(NUM_QUEUES), .SLOT_LEN(DMA_TDM_SLOT_LEN)) u_arb_dma (
+      .clk(clk), .reset(reset),
+      .bid_valid(dma_valid), .bid_priority(dma_prio),
+      .resource_idle(dma_idle),
+      .bid_grant(dma_grant)
+    );
+  end else begin : g_arb_dma_rr
+    VX_cp_arbiter #(.N(NUM_QUEUES)) u_arb_dma (
+      .clk(clk), .reset(reset),
+      .bid_valid(dma_valid), .bid_priority(dma_prio), .bid_grant(dma_grant)
+    );
+  end
   VX_cp_arbiter #(.N(NUM_QUEUES)) u_arb_dcr (
     .clk(clk), .reset(reset),
     .bid_valid(dcr_valid), .bid_priority(dcr_prio), .bid_grant(dcr_grant)

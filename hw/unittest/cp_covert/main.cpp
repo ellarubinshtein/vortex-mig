@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector> // Added 
+#include <string>
 
 #ifndef TRACE_START_TIME
 #define TRACE_START_TIME 0ull
@@ -49,6 +50,7 @@
 
 static uint64_t timestamp = 0;
 static bool     trace_en  = false;
+static uint64_t g_cycles  = 0;   // clock cycles since reset (advanced by cycle())
 double sc_time_stamp() { return timestamp; }
 bool   sim_trace_enabled() { return trace_en; }
 void   sim_trace_enable(bool e) { trace_en = e; }
@@ -302,6 +304,7 @@ static void cycle(vl_simulator<T>& sim, AxiSlave& slave, DevAxiSlave& dev, GpuMo
     dev.posedge_update(top); // Added
     gpu.posedge_update(top);
     tick = sim.step(tick, 2);
+    ++g_cycles;
     slave.comb_drive(top);
     dev.comb_drive(top); // Added
     gpu.comb_drive(top);
@@ -560,15 +563,33 @@ int main(int argc, char** argv) {
             return true;
         };
 
+        // Start every measurement at the same point of the TDM slot schedule
+        // (one slot per queue), so latencies differ only because of the
+        // hardware, never because of where in the schedule a command landed.
+        // Harmless under round-robin. Must match DMA_TDM_SLOT_LEN in
+        // VX_cp_core_top.sv.
+        constexpr uint64_t TDM_PERIOD = 2 * 320;
+        auto align = [&]() {
+            while (g_cycles % TDM_PERIOD != 0) cycle(sim, slave, dev, gpu, tick);
+        };
+
+        // Each DMA command copies at most 8 KB, so it fits in one TDM slot.
+        constexpr uint64_t MAX_CMD_BYTES = 8 * 1024;
+
         // Run A: sender (q1) idle, reciever (q0) does a small copy
+        align();
         send_copy(Q0_BASE, RING0_BASE, q0_tail, DST_A, DMA_SRC, DMA_BYTES);
         uint64_t lat_idle = wait_done(CMPL0_ADDR, ++q0_seq);
 
-        // Run B: sender (q1) starts a big copy, then the reciever (q0) sends another small copy.
-        send_copy(Q1_BASE, RING1_BASE, q1_tail, ATK_DST, ATK_SRC, ATK_BYTES);
+        // Run B: sender (q1) queues its 64 KB as 8 KB commands, then the
+        // reciever (q0) sends the same copy as in run A.
+        for (uint64_t off = 0; off < ATK_BYTES; off += MAX_CMD_BYTES)
+            send_copy(Q1_BASE, RING1_BASE, q1_tail, ATK_DST + off, ATK_SRC + off, MAX_CMD_BYTES);
+        q1_seq += ATK_BYTES / MAX_CMD_BYTES;
+        align();
         send_copy(Q0_BASE, RING0_BASE,  q0_tail, DST_B, DMA_SRC, DMA_BYTES);
         uint64_t lat_busy = wait_done(CMPL0_ADDR, ++q0_seq);
-        wait_done(CMPL1_ADDR, ++q1_seq);                     // let the attacker finish too
+        wait_done(CMPL1_ADDR, q1_seq);                       // let the sender finish all its commands
 
         std::printf("[leakage] reciever latency: sender idle = %llu cycles, sender busy = %llu cycles\n",
                     (unsigned long long)lat_idle, (unsigned long long)lat_busy);
@@ -577,8 +598,52 @@ int main(int argc, char** argv) {
                     copied(DST_A,   DMA_SRC, DMA_BYTES) ? "arrived" : "MISSING",
                     copied(ATK_DST, ATK_SRC, ATK_BYTES) ? "arrived" : "MISSING",
                     copied(DST_B,   DMA_SRC, DMA_BYTES) ? "arrived" : "MISSING");
-    }
     
+    // ===== Covert channel: the sender (q1) sends a bit string, the receiver (q0) decodes it =====
+
+        // Sender's action for a '0': a NOP (does not use the DMA).
+        auto send_nop = [&](uint16_t qbase, uint64_t ring, uint64_t& tail) {
+            uint8_t cl[64];
+            emit_nop_profiled(cl, 0xCAFEBABEull);            // profiled, so it isn't skipped as padding
+            slave.mem_write_cl(ring + (tail % 4096), cl);
+            tail += 64;
+            axil_write(sim, slave, dev, gpu, tick, qbase + Q_TAIL_LO, (uint32_t)tail);
+            axil_write(sim, slave, dev, gpu, tick, qbase + Q_TAIL_HI, (uint32_t)(tail >> 32));
+        };
+
+        const std::string message  = "101";
+        constexpr uint64_t RX_BYTES = 1024;        // receiver's small timed copy
+        constexpr uint64_t TX_BYTES = 8 * 1024;    // sender's copy for a '1' (8 KB: also fits a TDM slot later)
+
+        // Calibrate: receiver latency with the sender idle.
+        align();
+        send_copy(Q0_BASE, RING0_BASE, q0_tail, DST_A, DMA_SRC, RX_BYTES);
+        uint64_t rx_idle   = wait_done(CMPL0_ADDR, ++q0_seq);
+        uint64_t threshold = 2 * rx_idle;
+
+        std::string received;
+        for (char bit : message) {
+            align();                                 // every bit starts at the same schedule point
+            // Sender encodes the bit (goes first, so a '1' already holds the DMA).
+            if (bit == '1') send_copy(Q1_BASE, RING1_BASE, q1_tail, ATK_DST, ATK_SRC, TX_BYTES);
+            else            send_nop (Q1_BASE, RING1_BASE, q1_tail);
+
+            // Receiver times its own small copy.
+            send_copy(Q0_BASE, RING0_BASE, q0_tail, DST_A, DMA_SRC, RX_BYTES);
+            uint64_t lat = wait_done(CMPL0_ADDR, ++q0_seq);
+
+            // End of the slot: let the sender finish too.
+            wait_done(CMPL1_ADDR, ++q1_seq);
+
+            received += (lat > threshold) ? '1' : '0';
+            std::printf("[covert] sent %c  receiver latency %4llu cycles  -> read %c\n",
+                        bit, (unsigned long long)lat, received.back());
+        }
+
+        std::printf("[covert] sent \"%s\", received \"%s\" (threshold %llu cycles): %s\n",
+                    message.c_str(), received.c_str(), (unsigned long long)threshold,
+                    received == message ? "CHANNEL WORKS" : "no channel");
+        }
     // ----- Q_CONTROL.reset actually clears the queue -----
     //
     // The counters used to survive everything: q_reset_pulse was decoded in

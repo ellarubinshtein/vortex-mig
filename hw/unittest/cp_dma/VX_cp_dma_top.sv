@@ -182,6 +182,7 @@ module VX_cp_dma_top
     .grant    (grant),
     .cmd      (cmd_typed),
     .done     (done),
+    `UNUSED_PIN (idle),
     .satp     (satp),
     .axi_host (axi_host),
     .axi_dev  (axi_dev)

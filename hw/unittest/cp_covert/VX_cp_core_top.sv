@@ -21,7 +21,10 @@ module VX_cp_core_top
   parameter int ADDR_W     = 64,
   parameter int DATA_W     = 512,
   parameter int ID_W       = VX_CP_AXI_TID_WIDTH_C,
-  parameter int AXIL_AW    = 16
+  parameter int AXIL_AW    = 16,
+  // DMA arbitration: 0 = round-robin (original), 1 = TDM (the isolation fix).
+  parameter int DMA_ARB_TDM      = 1,
+  parameter int DMA_TDM_SLOT_LEN = 320   // keep TDM_PERIOD in main.cpp = 2 * this
 )(
   input  wire                       clk,
   input  wire                       reset,
@@ -228,7 +231,9 @@ module VX_cp_core_top
     .ADDR_W     (ADDR_W),
     .DATA_W     (DATA_W),
     .ID_W       (ID_W),
-    .AXIL_AW    (AXIL_AW)
+    .AXIL_AW    (AXIL_AW),
+    .DMA_ARB_TDM      (DMA_ARB_TDM),
+    .DMA_TDM_SLOT_LEN (DMA_TDM_SLOT_LEN)
   ) u_dut (
     .clk       (clk),
     .reset     (reset),
