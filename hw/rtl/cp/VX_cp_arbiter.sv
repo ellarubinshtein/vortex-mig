@@ -27,7 +27,7 @@ module VX_cp_arbiter
 )(
   input  wire                  clk,
   input  wire                  reset,
-
+  
   input  wire                  bid_valid    [N],
   input  wire [1:0]            bid_priority [N],
   output logic                 bid_grant    [N]
